@@ -1,0 +1,652 @@
+/* ═══════════════════════════════════════════════════════════════
+   DLPSite — Frontend App
+   ═══════════════════════════════════════════════════════════════ */
+
+'use strict';
+
+// ── Socket.IO ─────────────────────────────────────────────────
+const socket = io();
+socket.on('connect', () => setStatus(true));
+socket.on('disconnect', () => setStatus(false));
+
+// ── State ──────────────────────────────────────────────────────
+let currentJobId = null;
+let currentFormat = 'video';
+let batchFormat = 'video';
+let history = JSON.parse(localStorage.getItem('dlp_history') || '[]');
+let settings = JSON.parse(localStorage.getItem('dlp_settings') || '{}');
+
+// ── DOM refs ───────────────────────────────────────────────────
+const sidebar    = document.getElementById('sidebar');
+const overlay    = document.getElementById('overlay');
+const burgerBtn  = document.getElementById('burgerBtn');
+const closeSB    = document.getElementById('closeSidebar');
+const urlInput   = document.getElementById('urlInput');
+const pasteBtn   = document.getElementById('pasteBtn');
+const clearBtn   = document.getElementById('clearBtn');
+const infoBtn    = document.getElementById('infoBtn');
+const downloadBtn= document.getElementById('downloadBtn');
+const cancelBtn  = document.getElementById('cancelBtn');
+const progressCard= document.getElementById('progressCard');
+const filesCard  = document.getElementById('filesCard');
+const infoPreview= document.getElementById('infoPreview');
+const newDlBtn   = document.getElementById('newDownloadBtn');
+const batchDlBtn = document.getElementById('batchDownloadBtn');
+const clearHistBtn= document.getElementById('clearHistoryBtn');
+
+// ── Loading screen ─────────────────────────────────────────────
+const loadingHTML = `
+<div class="loading-screen" id="loadingScreen">
+  <div class="loading-logo">DLP<span>SITE</span></div>
+  <div class="loading-bar-wrap"><div class="loading-bar"></div></div>
+  <div style="font-size:13px;color:var(--text3);font-family:var(--font-mono)">Başlatılıyor...</div>
+</div>`;
+document.body.insertAdjacentHTML('afterbegin', loadingHTML);
+
+window.addEventListener('load', () => {
+  setTimeout(() => {
+    const ls = document.getElementById('loadingScreen');
+    if (ls) { ls.style.animation = 'toastOut 0.4s ease forwards'; setTimeout(() => ls.remove(), 400); }
+  }, 800);
+});
+
+// Toast container
+const toastContainer = document.createElement('div');
+toastContainer.className = 'toast-container';
+document.body.appendChild(toastContainer);
+
+// ── Utilities ──────────────────────────────────────────────────
+function toast(msg, type = 'info', duration = 3500) {
+  const t = document.createElement('div');
+  const icons = { success: '✅', error: '❌', info: 'ℹ️' };
+  t.className = `toast ${type}`;
+  t.innerHTML = `<span>${icons[type] || '📢'}</span> ${msg}`;
+  toastContainer.appendChild(t);
+  setTimeout(() => { t.style.animation = 'toastOut 0.3s ease forwards'; setTimeout(() => t.remove(), 300); }, duration);
+}
+
+function setStatus(ok) {
+  const dot   = document.getElementById('statusDot');
+  const label = document.getElementById('statusLabel');
+  if (ok) { dot.classList.remove('error'); label.textContent = 'Bağlı'; }
+  else    { dot.classList.add('error');    label.textContent = 'Bağlantı yok'; }
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return '';
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1048576) return (bytes/1024).toFixed(1) + ' KB';
+  if (bytes < 1073741824) return (bytes/1048576).toFixed(1) + ' MB';
+  return (bytes/1073741824).toFixed(2) + ' GB';
+}
+
+function formatDuration(sec) {
+  if (!sec) return '';
+  const h = Math.floor(sec/3600);
+  const m = Math.floor((sec%3600)/60);
+  const s = sec%60;
+  if (h) return `${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+  return `${m}:${String(s).padStart(2,'0')}`;
+}
+
+function formatNumber(n) {
+  if (!n) return '';
+  if (n >= 1e6) return (n/1e6).toFixed(1) + 'M';
+  if (n >= 1e3) return (n/1e3).toFixed(1) + 'K';
+  return String(n);
+}
+
+const PLATFORMS = {
+  youtube:     { icon: '▶️',  name: 'YouTube',      color: '#ff0000' },
+  instagram:   { icon: '📸', name: 'Instagram',    color: '#c13584' },
+  tiktok:      { icon: '🎵', name: 'TikTok',       color: '#010101' },
+  twitter:     { icon: '🐦', name: 'Twitter / X',  color: '#1da1f2' },
+  reddit:      { icon: '🤖', name: 'Reddit',       color: '#ff4500' },
+  facebook:    { icon: '👥', name: 'Facebook',     color: '#1877f2' },
+  twitch:      { icon: '🎮', name: 'Twitch',       color: '#9147ff' },
+  vimeo:       { icon: '🎞️', name: 'Vimeo',       color: '#1ab7ea' },
+  dailymotion: { icon: '📽️', name: 'Dailymotion', color: '#0066dc' },
+  soundcloud:  { icon: '🎧', name: 'SoundCloud',  color: '#ff5500' },
+  bilibili:    { icon: '📺', name: 'Bilibili',    color: '#00a1d6' },
+  nsfw:        { icon: '🔞', name: 'NSFW Site',   color: '#ff4466' },
+  generic:     { icon: '🌐', name: 'Genel Site',  color: '#8888aa' },
+};
+
+// ── Sidebar toggle ─────────────────────────────────────────────
+function openSidebar()  { sidebar.classList.add('open');  overlay.classList.add('active'); }
+function closeSidebar() { sidebar.classList.remove('open'); overlay.classList.remove('active'); }
+
+burgerBtn.addEventListener('click', openSidebar);
+closeSB.addEventListener('click', closeSidebar);
+overlay.addEventListener('click', closeSidebar);
+
+// ── Navigation ─────────────────────────────────────────────────
+document.querySelectorAll('.nav-item').forEach(item => {
+  item.addEventListener('click', e => {
+    e.preventDefault();
+    const view = item.dataset.view;
+    if (view) showView(view);
+    const preset = item.dataset.preset;
+    if (preset) applyPreset(preset, item.dataset.site);
+    document.querySelectorAll('.nav-item').forEach(i => i.classList.remove('active'));
+    item.classList.add('active');
+    closeSidebar();
+  });
+});
+
+function showView(name) {
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  const v = document.getElementById('view-' + name);
+  if (v) {
+    v.classList.add('active');
+    if (name === 'sites') loadSites();
+    if (name === 'about') loadAbout();
+    if (name === 'history') renderHistory();
+    if (name === 'settings') loadSettings();
+  }
+}
+
+function applyPreset(preset, site) {
+  const hints = {
+    youtube:     'https://www.youtube.com/watch?v=',
+    instagram:   'https://www.instagram.com/p/',
+    tiktok:      'https://www.tiktok.com/@username/video/',
+    twitter:     'https://twitter.com/username/status/',
+    reddit:      'https://www.reddit.com/r/',
+    facebook:    'https://www.facebook.com/watch?v=',
+    twitch:      'https://www.twitch.tv/',
+    soundcloud:  'https://soundcloud.com/',
+    vimeo:       'https://vimeo.com/',
+    dailymotion: 'https://www.dailymotion.com/video/',
+    bilibili:    'https://www.bilibili.com/video/',
+    nsfw:        `https://www.${site || 'xvideos'}.com/video`,
+  };
+  if (hints[preset]) {
+    urlInput.placeholder = hints[preset] + '...';
+    urlInput.focus();
+  }
+  if (preset === 'nsfw') {
+    toast('🔞 NSFW modunda — URL yapıştırın', 'info');
+  }
+}
+
+// ── Platform detection ─────────────────────────────────────────
+function detectPlatform(url) {
+  if (!url) return null;
+  try {
+    const h = new URL(url).hostname.replace('www.', '');
+    if (h.includes('youtube') || h.includes('youtu.be')) return 'youtube';
+    if (h.includes('instagram'))   return 'instagram';
+    if (h.includes('tiktok'))      return 'tiktok';
+    if (h.includes('twitter') || h.includes('x.com')) return 'twitter';
+    if (h.includes('reddit'))      return 'reddit';
+    if (h.includes('facebook') || h.includes('fb.watch')) return 'facebook';
+    if (h.includes('twitch'))      return 'twitch';
+    if (h.includes('vimeo'))       return 'vimeo';
+    if (h.includes('dailymotion')) return 'dailymotion';
+    if (h.includes('soundcloud'))  return 'soundcloud';
+    if (h.includes('bilibili'))    return 'bilibili';
+    const nsfwHosts = ['xvideos','xnxx','pornhub','xhamster','redtube','youporn','tube8','spankbang','eporner'];
+    if (nsfwHosts.some(s => h.includes(s))) return 'nsfw';
+    return 'generic';
+  } catch { return null; }
+}
+
+function updatePlatformIndicator(url) {
+  const ind  = document.getElementById('platformIndicator');
+  const icon = document.getElementById('platformIcon');
+  const name = document.getElementById('platformName');
+  const p = detectPlatform(url);
+  if (p && PLATFORMS[p]) {
+    icon.textContent = PLATFORMS[p].icon;
+    name.textContent = PLATFORMS[p].name + ' algılandı';
+    ind.className = 'platform-indicator ' + (p === 'nsfw' ? 'nsfw' : 'detected');
+  } else {
+    icon.textContent = '🌐';
+    name.textContent = 'Platform algılanıyor...';
+    ind.className = 'platform-indicator';
+  }
+}
+
+// ── URL input handlers ─────────────────────────────────────────
+let infoDebounce;
+urlInput.addEventListener('input', () => {
+  const url = urlInput.value.trim();
+  updatePlatformIndicator(url);
+  downloadBtn.disabled = !url;
+  if (!url) { hideInfoPreview(); return; }
+
+  clearTimeout(infoDebounce);
+  if (settings.autoInfo !== false && url.startsWith('http')) {
+    infoDebounce = setTimeout(() => fetchInfo(url), 900);
+  }
+});
+
+pasteBtn.addEventListener('click', async () => {
+  try {
+    const text = await navigator.clipboard.readText();
+    urlInput.value = text;
+    urlInput.dispatchEvent(new Event('input'));
+    toast('📋 Panoya yapıştırıldı', 'success');
+  } catch { toast('Pano erişimi reddedildi', 'error'); }
+});
+
+clearBtn.addEventListener('click', () => {
+  urlInput.value = '';
+  urlInput.dispatchEvent(new Event('input'));
+  hideInfoPreview();
+  resetDownloadUI();
+});
+
+// ── Format toggles ─────────────────────────────────────────────
+document.querySelectorAll('[data-format]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const group = btn.closest('.toggle-group');
+    group.querySelectorAll('.toggle').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const isBatch = btn.id.startsWith('batch');
+    if (isBatch) batchFormat = btn.dataset.format;
+    else {
+      currentFormat = btn.dataset.format;
+      document.getElementById('qualityGroup').style.display = currentFormat === 'audio' ? 'none' : '';
+    }
+  });
+});
+
+// ── Info fetch ─────────────────────────────────────────────────
+async function fetchInfo(url) {
+  infoBtn.textContent = '⏳ Yükleniyor...';
+  infoBtn.disabled = true;
+  try {
+    const res  = await fetch('/api/info', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ url }) });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    renderInfoPreview(data);
+    downloadBtn.disabled = false;
+  } catch (err) {
+    toast('Bilgi alınamadı: ' + err.message, 'error');
+    downloadBtn.disabled = false;
+  } finally {
+    infoBtn.textContent = '🔍 Bilgi Al';
+    infoBtn.disabled = false;
+  }
+}
+
+function renderInfoPreview(info) {
+  document.getElementById('infoThumb').src    = info.thumbnail || '';
+  document.getElementById('infoTitle').textContent    = info.title || '';
+  document.getElementById('infoUploader').textContent = info.uploader || '';
+  document.getElementById('infoDuration').textContent = formatDuration(info.duration);
+  document.getElementById('infoViews').textContent   = info.view_count ? '👁 ' + formatNumber(info.view_count) : '';
+  document.getElementById('infoLikes').textContent   = info.like_count ? '❤️ ' + formatNumber(info.like_count) : '';
+  document.getElementById('infoDesc').textContent    = info.description || '';
+
+  const fmtDiv = document.getElementById('infoFormats');
+  fmtDiv.innerHTML = '';
+  (info.formats || []).forEach(f => {
+    const b = document.createElement('span');
+    b.className = 'fmt-badge';
+    b.textContent = f.height + 'p';
+    fmtDiv.appendChild(b);
+  });
+
+  infoPreview.style.display = 'flex';
+}
+
+function hideInfoPreview() { infoPreview.style.display = 'none'; }
+
+infoBtn.addEventListener('click', () => {
+  const url = urlInput.value.trim();
+  if (!url) { toast('URL girin', 'error'); return; }
+  fetchInfo(url);
+});
+
+// ── Download ───────────────────────────────────────────────────
+downloadBtn.addEventListener('click', startDownload);
+
+async function startDownload() {
+  const url = urlInput.value.trim();
+  if (!url) { toast('URL girin', 'error'); return; }
+
+  const format  = currentFormat;
+  const quality = document.getElementById('qualitySelect').value;
+
+  downloadBtn.querySelector('.btn-text').style.display = 'none';
+  downloadBtn.querySelector('.btn-loading').style.display = 'flex';
+  downloadBtn.disabled = true;
+
+  try {
+    const res  = await fetch('/api/download', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ url, format, quality }) });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+
+    currentJobId = data.jobId;
+    socket.emit('join', currentJobId);
+
+    showProgressCard(url);
+    addToHistory({ url, format, quality, platform: detectPlatform(url) });
+  } catch (err) {
+    toast('İndirme başlatılamadı: ' + err.message, 'error');
+    resetDownloadBtn();
+  }
+}
+
+function showProgressCard(url) {
+  filesCard.style.display  = 'none';
+  infoPreview.style.display= 'none';
+  progressCard.style.display = 'block';
+  document.getElementById('progressTitle').textContent = url.length > 60 ? url.slice(0,60)+'...' : url;
+  document.getElementById('progressBar').style.width = '0%';
+  document.getElementById('progressPercent').textContent = '0%';
+  document.getElementById('progressSpeed').textContent = '';
+  document.getElementById('progressEta').textContent = '';
+  document.getElementById('progressSize').textContent = '';
+  document.getElementById('progressLog').textContent = '';
+}
+
+// Socket events for download progress
+socket.on('progress', d => {
+  document.getElementById('progressBar').style.width = d.progress + '%';
+  document.getElementById('progressPercent').textContent = d.progress.toFixed(1) + '%';
+  if (d.speed) document.getElementById('progressSpeed').textContent = '⚡ ' + d.speed;
+  if (d.eta)   document.getElementById('progressEta').textContent   = '⏱ ETA: ' + d.eta;
+  if (d.size)  document.getElementById('progressSize').textContent  = '📦 ' + d.size;
+  const log = document.getElementById('progressLog');
+  if (d.line) { log.textContent = d.line; }
+});
+
+socket.on('log', d => {
+  const log = document.getElementById('progressLog');
+  log.textContent = d.message;
+});
+
+socket.on('complete', d => {
+  progressCard.style.display = 'none';
+  filesCard.style.display = 'block';
+  renderFiles(d.files);
+  resetDownloadBtn();
+  toast('✅ İndirme tamamlandı!', 'success');
+  socket.emit('leave', currentJobId);
+  currentJobId = null;
+});
+
+socket.on('error', d => {
+  progressCard.style.display = 'none';
+  toast('❌ ' + d.message, 'error');
+  resetDownloadBtn();
+  socket.emit('leave', currentJobId);
+  currentJobId = null;
+});
+
+function renderFiles(files) {
+  const list = document.getElementById('filesList');
+  list.innerHTML = '';
+  files.forEach(f => {
+    const item = document.createElement('div');
+    item.className = 'file-item';
+    item.innerHTML = `
+      <span style="font-size:20px">📄</span>
+      <span class="file-name">${f.name}</span>
+      <span class="file-size">${formatBytes(f.size)}</span>
+      <a class="file-download" href="${f.url}" download="${f.name}" target="_blank">⬇ İndir</a>`;
+    list.appendChild(item);
+  });
+}
+
+cancelBtn.addEventListener('click', async () => {
+  if (!currentJobId) return;
+  try {
+    await fetch('/api/cancel/' + currentJobId, { method:'POST' });
+    progressCard.style.display = 'none';
+    resetDownloadBtn();
+    toast('İndirme iptal edildi', 'info');
+    socket.emit('leave', currentJobId);
+    currentJobId = null;
+  } catch { toast('İptal edilemedi', 'error'); }
+});
+
+newDlBtn.addEventListener('click', () => {
+  filesCard.style.display = 'none';
+  urlInput.value = '';
+  urlInput.dispatchEvent(new Event('input'));
+  hideInfoPreview();
+  resetDownloadBtn();
+});
+
+function resetDownloadBtn() {
+  downloadBtn.querySelector('.btn-text').style.display = 'inline';
+  downloadBtn.querySelector('.btn-loading').style.display = 'none';
+  downloadBtn.disabled = false;
+}
+
+function resetDownloadUI() {
+  progressCard.style.display = 'none';
+  filesCard.style.display    = 'none';
+  downloadBtn.disabled = true;
+  resetDownloadBtn();
+}
+
+// ── Batch Download ─────────────────────────────────────────────
+batchDlBtn.addEventListener('click', async () => {
+  const raw  = document.getElementById('batchUrls').value.trim();
+  const urls = raw.split('\n').map(s => s.trim()).filter(Boolean);
+  if (!urls.length) { toast('En az bir URL girin', 'error'); return; }
+
+  const quality = document.getElementById('batchQuality').value;
+  batchDlBtn.textContent = '⏳ Başlatılıyor...';
+  batchDlBtn.disabled = true;
+
+  const res  = await fetch('/api/batch', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ urls, format: batchFormat, quality }) });
+  const data = await res.json();
+
+  const results = document.getElementById('batchResults');
+  results.innerHTML = '';
+
+  const itemMap = {};
+  data.jobs.forEach((jobId, i) => {
+    const url = urls[i];
+    const item = document.createElement('div');
+    item.className = 'batch-item';
+    item.id = 'batch-' + jobId;
+    item.innerHTML = `
+      <span style="font-size:18px">${PLATFORMS[detectPlatform(url)]?.icon || '🌐'}</span>
+      <span class="batch-url">${url}</span>
+      <span class="batch-item-progress" id="bprog-${jobId}">0%</span>
+      <span class="batch-status pending" id="bstat-${jobId}">⏳</span>`;
+    results.appendChild(item);
+    itemMap[jobId] = { url };
+  });
+
+  socket.emit('join_batch', data.batchId);
+
+  socket.on('batch_progress', d => {
+    const el = document.getElementById('bprog-' + d.jobId);
+    if (el) el.textContent = d.progress.toFixed(0) + '%';
+  });
+
+  socket.on('batch_item_complete', d => {
+    const s = document.getElementById('bstat-' + d.jobId);
+    if (s) { s.textContent = '✅'; s.className = 'batch-status done'; }
+    addToHistory({ url: d.url, format: batchFormat, quality, platform: detectPlatform(d.url) });
+  });
+
+  socket.on('batch_item_error', d => {
+    const s = document.getElementById('bstat-' + d.jobId);
+    if (s) { s.textContent = '❌'; s.className = 'batch-status error'; }
+  });
+
+  toast('📦 Toplu indirme başlatıldı — ' + urls.length + ' URL', 'success');
+  batchDlBtn.textContent = '⬇ Tümünü İndir';
+  batchDlBtn.disabled = false;
+});
+
+// ── History ────────────────────────────────────────────────────
+function addToHistory(item) {
+  history.unshift({ ...item, time: Date.now() });
+  if (history.length > 100) history = history.slice(0, 100);
+  localStorage.setItem('dlp_history', JSON.stringify(history));
+}
+
+function renderHistory() {
+  const list = document.getElementById('historyList');
+  if (!history.length) { list.innerHTML = '<div class="empty-state">Henüz indirme yok.</div>'; return; }
+  list.innerHTML = '';
+  history.forEach(h => {
+    const p = h.platform || 'generic';
+    const item = document.createElement('div');
+    item.className = 'history-item';
+    item.innerHTML = `
+      <span class="history-platform">${PLATFORMS[p]?.icon || '🌐'}</span>
+      <div class="history-info">
+        <div class="history-title">${PLATFORMS[p]?.name || 'Bilinmeyen'} — ${h.format === 'audio' ? '🎵 Ses' : '🎬 Video'} ${h.quality || ''}</div>
+        <div class="history-url">${h.url}</div>
+      </div>
+      <span class="history-time">${timeAgo(h.time)}</span>
+      <button class="file-download" style="font-size:12px;padding:6px 12px" onclick="redownload('${h.url}')">↺ Tekrar</button>`;
+    list.appendChild(item);
+  });
+}
+
+function timeAgo(ts) {
+  const sec = Math.floor((Date.now() - ts) / 1000);
+  if (sec < 60) return 'Az önce';
+  if (sec < 3600) return Math.floor(sec/60) + ' dk önce';
+  if (sec < 86400) return Math.floor(sec/3600) + ' sa önce';
+  return Math.floor(sec/86400) + ' gün önce';
+}
+
+function redownload(url) {
+  urlInput.value = url;
+  urlInput.dispatchEvent(new Event('input'));
+  showView('home');
+  document.querySelectorAll('.nav-item').forEach(i => i.classList.remove('active'));
+  document.querySelector('[data-view="home"]').classList.add('active');
+  toast('URL yüklendi', 'info');
+}
+
+clearHistBtn.addEventListener('click', () => {
+  history = [];
+  localStorage.removeItem('dlp_history');
+  renderHistory();
+  toast('Geçmiş temizlendi', 'info');
+});
+
+// ── Sites ──────────────────────────────────────────────────────
+let allSites = [];
+async function loadSites() {
+  if (allSites.length) return;
+  document.getElementById('sitesStats').textContent = 'Yükleniyor...';
+  try {
+    const res  = await fetch('/api/supported-sites');
+    const data = await res.json();
+    allSites = data.sites;
+    document.getElementById('sitesStats').textContent = `${data.count} desteklenen platform`;
+    renderSites(allSites);
+  } catch { document.getElementById('sitesStats').textContent = 'Yüklenemedi'; }
+}
+
+function renderSites(sites) {
+  const grid = document.getElementById('sitesGrid');
+  grid.innerHTML = '';
+  sites.slice(0, 500).forEach(s => {
+    const tag = document.createElement('div');
+    tag.className = 'site-tag';
+    tag.textContent = s;
+    tag.title = 'Kullan: ' + s;
+    tag.addEventListener('click', () => {
+      urlInput.placeholder = s + ' URL yapıştırın...';
+      showView('home');
+      document.querySelectorAll('.nav-item').forEach(i => i.classList.remove('active'));
+      document.querySelector('[data-view="home"]').classList.add('active');
+    });
+    grid.appendChild(tag);
+  });
+}
+
+document.getElementById('sitesSearch').addEventListener('input', e => {
+  const q = e.target.value.toLowerCase();
+  renderSites(allSites.filter(s => s.toLowerCase().includes(q)));
+});
+
+// ── About ──────────────────────────────────────────────────────
+async function loadAbout() {
+  try {
+    const [vRes, hRes] = await Promise.all([
+      fetch('/api/ytdlp-version'),
+      fetch('/api/health'),
+    ]);
+    const vData = await vRes.json();
+    const hData = await hRes.json();
+    document.getElementById('aVersion').textContent = vData.version || '-';
+    document.getElementById('aUptime').textContent  = Math.floor(hData.uptime / 60) + 'm';
+    document.getElementById('ytdlpVersion').textContent = 'yt-dlp ' + (vData.version || '?');
+  } catch {}
+}
+
+// ── Settings ───────────────────────────────────────────────────
+function loadSettings() {
+  const autoInfo = document.getElementById('autoInfo');
+  const darkMode = document.getElementById('darkMode');
+  const showNsfw = document.getElementById('showNsfw');
+  const defQual  = document.getElementById('defaultQuality');
+
+  autoInfo.checked = settings.autoInfo !== false;
+  darkMode.checked = settings.darkMode !== false;
+  showNsfw.checked = settings.showNsfw !== false;
+  defQual.value    = settings.defaultQuality || '1080';
+
+  autoInfo.addEventListener('change', () => { settings.autoInfo = autoInfo.checked; saveSettings(); });
+  showNsfw.addEventListener('change', () => {
+    settings.showNsfw = showNsfw.checked;
+    saveSettings();
+    document.querySelector('.nsfw-section').style.display = showNsfw.checked ? '' : 'none';
+  });
+  defQual.addEventListener('change', () => { settings.defaultQuality = defQual.value; saveSettings(); document.getElementById('qualitySelect').value = defQual.value; });
+  darkMode.addEventListener('change', () => { settings.darkMode = darkMode.checked; saveSettings(); /* could toggle theme */ });
+}
+
+function saveSettings() { localStorage.setItem('dlp_settings', JSON.stringify(settings)); }
+
+// ── Quick platform grid ────────────────────────────────────────
+(function buildPlatformGrid() {
+  const grid = document.getElementById('platformGrid');
+  const cards = [
+    { icon:'▶️',  name:'YouTube',     preset:'youtube'     },
+    { icon:'📸', name:'Instagram',   preset:'instagram'   },
+    { icon:'🎵', name:'TikTok',      preset:'tiktok'      },
+    { icon:'🐦', name:'Twitter/X',   preset:'twitter'     },
+    { icon:'🤖', name:'Reddit',      preset:'reddit'      },
+    { icon:'👥', name:'Facebook',    preset:'facebook'    },
+    { icon:'🎮', name:'Twitch',      preset:'twitch'      },
+    { icon:'🎧', name:'SoundCloud',  preset:'soundcloud'  },
+    { icon:'🎞️', name:'Vimeo',      preset:'vimeo'       },
+    { icon:'📺', name:'Bilibili',    preset:'bilibili'    },
+    { icon:'🔞', name:'XVideos',     preset:'nsfw', site:'xvideos', nsfw:true },
+    { icon:'🔞', name:'PornHub',     preset:'nsfw', site:'pornhub', nsfw:true },
+  ];
+  cards.forEach(c => {
+    const card = document.createElement('div');
+    card.className = 'platform-card' + (c.nsfw ? ' nsfw' : '');
+    card.innerHTML = `<span class="platform-card-icon">${c.icon}</span><span class="platform-card-name">${c.name}</span>`;
+    card.addEventListener('click', () => applyPreset(c.preset, c.site));
+    grid.appendChild(card);
+  });
+})();
+
+// ── Init ───────────────────────────────────────────────────────
+(async function init() {
+  // Apply settings
+  if (settings.showNsfw === false) {
+    document.querySelector('.nsfw-section').style.display = 'none';
+  }
+  if (settings.defaultQuality) {
+    document.getElementById('qualitySelect').value = settings.defaultQuality;
+  }
+
+  // Load yt-dlp version
+  try {
+    const res  = await fetch('/api/ytdlp-version');
+    const data = await res.json();
+    document.getElementById('ytdlpVersion').textContent = 'yt-dlp ' + (data.version || '?');
+  } catch {}
+})();
